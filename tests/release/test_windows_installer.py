@@ -63,7 +63,11 @@ public static class Program
             values[0] = Environment.CurrentDirectory;
             values[1] = Environment.GetEnvironmentVariable("FAKE_INHERITED_VALUE") ?? "";
             Array.Copy(args, 0, values, 2, args.Length);
-            File.WriteAllLines(Path.Combine(records, Process.GetCurrentProcess().Id + ".txt"), values);
+            using (Process process = Process.GetCurrentProcess())
+            {
+                string name = process.Id + "-" + process.StartTime.ToFileTimeUtc() + ".txt";
+                File.WriteAllLines(Path.Combine(records, name), values);
+            }
         }
         if ((args.Length > 0 && args[0] == "--child") ||
             (Environment.GetEnvironmentVariable("FAKE_BOOTSTRAP_CHILD") == "1" &&
@@ -313,23 +317,57 @@ def test_package_process_outcomes_restore_environment_and_cleanup(
         assert "not a valid" in result.stdout
     assert not report.exists()
     for record in records.glob("*.txt"):
-        assert not _process_running(int(record.stem)), record
+        assert not _process_running(record), record
 
 
-def _process_running(pid):
+def _process_running(record: Path) -> bool:
+    # Windows can reuse a PID before the test checks the launch record.
+    pid, recorded_start = map(int, record.stem.split("-"))
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel32.OpenProcess(0x00100000, False, pid)
+    handle = kernel32.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED_INFORMATION
     if not handle:
         assert ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: exited PID
         return False
     try:
-        return kernel32.WaitForSingleObject(handle, 0) == 258  # WAIT_TIMEOUT
+        creation, exit_time, kernel, user = (wintypes.FILETIME() for _ in range(4))
+        if not kernel32.GetProcessTimes(
+            handle,
+            ctypes.byref(creation),
+            ctypes.byref(exit_time),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if (creation.dwHighDateTime << 32 | creation.dwLowDateTime) != recorded_start:
+            return False
+        status = kernel32.WaitForSingleObject(handle, 0)
+        if status == 0xFFFFFFFF:  # WAIT_FAILED
+            raise ctypes.WinError(ctypes.get_last_error())
+        return status == 258  # WAIT_TIMEOUT
     finally:
         kernel32.CloseHandle(handle)
+
+
+def test_process_record_distinguishes_reused_pid(tmp_path, smoke_app):
+    env = _installer_environment(FAKE_PROCESS_RECORD_DIR=str(tmp_path))
+    process = subprocess.Popen([str(smoke_app), "--hold"], env=env)
+    try:
+        deadline = time.monotonic() + 5
+        while not list(tmp_path.glob("*.txt")) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        (record,) = tmp_path.glob("*.txt")
+        assert _process_running(record) is True
+        assert _process_running(tmp_path / f"{process.pid}-0.txt") is False
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    assert _process_running(record) is False
 
 
 @pytest.mark.parametrize("timeout", [False, True])
@@ -353,7 +391,7 @@ def test_setup_installer_waits_for_descendants_and_closes_tree(setup_process_res
         assert "3010" in result.stdout
         assert child_done.read_text() == "done"
     for record in records.glob("*.txt"):
-        assert not _process_running(int(record.stem)), record
+        assert not _process_running(record), record
 
 
 @pytest.mark.parametrize("exit_code", [0, 3010, 7])
