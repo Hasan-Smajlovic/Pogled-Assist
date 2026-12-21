@@ -48,7 +48,7 @@ Typed text, suggestions, phrases, key labels and content action IDs are excluded
 
 | Owner | Responsibility |
 | --- | --- |
-| `ui/diagnostic_recordings.py` (`DiagnosticRecordings`) | Application-lifetime status, start/stop requests, Qt delivery, history/export queue and the shared indicator |
+| `ui/diagnostic_recordings.py` (`DiagnosticRecordings`) | Application-lifetime status, start/stop requests, Qt delivery, history/export queue, the whole-log export request and the shared indicator |
 | `diagnostics.py` and `log_transport.py` | Existing observations and the persistent `LogWriter`; recording admission, event order, deadlines, segment rotation and final drain |
 | `diagnostic_recording.py` (`RecordingStore`) | Metadata validation, crash recovery, retention, full inspection and atomic support ZIP export |
 | `ui/recording_badge.py` | One shared `RecordingIndicator` and passive `RecordingBadge` views; no recording or input decisions |
@@ -97,6 +97,12 @@ The local ZIP includes these files; it does not copy a settings or logs folder:
 | `provjera/rezultat.json`, `provjera/izvjestaj.txt` | Only when explicitly selected: one current-memory or saved gaze-check report, with its own date, policy, simulation flag and state |
 
 Nothing is attached automatically or sent over the network. Payloads and SHA-256 are streamed in bounded chunks; a changed source aborts export before replacement. Export uses an adjacent temporary file and atomic replacement of the exact Windows Save As destination, without appending an extension after overwrite confirmation. Failures preserve an existing destination. Trace coordinates/geometry can reveal activity; composed/spoken text, key labels, credentials, the speech library, audio, screenshots and device serial numbers are excluded. `GAZE_KEYS` and `recording_context` in `recording_metadata.py` (also exposed by `diagnostic_recording.py`) own recording-context selection; `SETTING_KEYS` and `ENVIRONMENT_KEYS` in `tracking/gaze_check_report.py` own report context. Extend those explicit allowlists rather than serializing whole settings or device objects.
+
+### Whole log export
+
+**Postavke > Podrška > Izvezi logove** queues one job on the same serial file worker as recording export. `log_export.py` lists files with the retention policy's `managed_items`, so it takes exactly the ordinary text logs, ordinary JSONL segments and manual recordings (segments and `recording.json`) that retention manages; unknown, linked and unrelated files, gaze-check reports and settings stay out. Each listed item is reserved against retention for the whole job and released afterwards. Files are stored under `logs/` with their relative paths, so the extracted folder is valid input for the [offline reader](#diagnostic-log-analysis).
+
+Current output keeps growing: each file is copied up to the size it had when opened, hashed in bounded chunks, and recorded in `manifest.json` (schema 1, creation time, build identity, `files` with byte size and SHA-256, `missing_files`). A file rotated away or deleted after listing is named in `missing_files` instead of failing the export. With no managed file, nothing is written. The ZIP goes to an adjacent temporary file and is atomically moved to `pogled-logovi-<YYYYMMDD-HHMMSS>.zip` in the first existing of Downloads, Desktop and home (`QStandardPaths`, resolved on the Qt thread; the worker checks existence). A destination inside the logs folder is rejected. The export adds no log event, so typed text stays excluded by the [logging contract](#diagnostic-logging). Ordinary text logs may include local file paths and therefore the Windows user name.
 
 ### Build identity
 

@@ -572,3 +572,43 @@ def test_new_windows_and_speech_dialogs_show_current_recording(hotbar_gaze, qtbo
     assert check._test_controls.geometry() == geometry
     assert check._test_controls.height() == 168
     assert not hotbar._diagnostic_recordings.indicator._confirmation.isActive()
+
+
+def test_settings_exports_all_logs_to_downloads_by_one_selection(
+    hotbar_gaze, qtbot, monkeypatch, tmp_path
+):
+    from pogled_assist import toolbar
+    from pogled_assist.ui import diagnostic_recordings
+
+    hotbar, controller, _feed, _actions, _progress = hotbar_gaze
+    outbox = tmp_path / "Downloads"
+    outbox.mkdir()
+    monkeypatch.setattr(diagnostic_recordings, "log_export_folders", lambda: (outbox,))
+    monkeypatch.setattr(
+        toolbar.SettingsWindow, "_sync_startup_setting_from_windows", lambda _self: None
+    )
+    hotbar._open_settings()
+    settings = hotbar._settings_window
+    settings._select_tab(3)
+    page = settings._support_page
+    assert page._export_button.text() == "Izvezi logove"
+    assert "folderu Preuzimanja" in page._export_status.text()
+
+    page._export_button.click()
+    qtbot.waitUntil(page._export_button.isEnabled, timeout=5000)
+    assert page._export_status.text().startswith("Još nema logova za izvoz")
+    assert not list(outbox.iterdir())
+
+    logs = hotbar._diagnostic_recordings.store.directory.parent
+    logs.mkdir(parents=True, exist_ok=True)
+    (logs / "latest.txt").write_bytes(b"session\n")
+    page._export_button.click()
+    assert not page._export_button.isEnabled()
+    assert page._export_status.text().startswith("Izvozim logove")
+    qtbot.waitUntil(page._export_button.isEnabled, timeout=5000)
+    (saved,) = outbox.glob("pogled-logovi-*.zip")
+    assert str(saved) in page._export_status.text()
+    with ZipFile(saved) as archive:
+        assert archive.read("logs/latest.txt") == b"session\n"
+    # Exporting never suspends gaze input or leaves Settings.
+    assert not controller._input_suspended and settings.isVisible()

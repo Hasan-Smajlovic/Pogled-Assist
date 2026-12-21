@@ -17,6 +17,7 @@ pytestmark = pytest.mark.e2e
         (GeneralSettingsPage, "_startup_checkbox", "toggle_start_with_windows"),
         (SpeechSettingsPage, "_test_speech_button", "request_speech_test"),
         (SupportSettingsPage, "_logging_checkbox", "toggle_logging_enabled"),
+        (SupportSettingsPage, "_export_button", "export_logs_requested"),
     ],
 )
 def test_pages_support_mouse_and_gaze_without_a_settings_window(

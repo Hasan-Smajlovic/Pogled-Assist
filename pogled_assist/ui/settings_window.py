@@ -236,6 +236,7 @@ class SettingsWindow(QWidget):
     calibration_requested = Signal()
     gaze_check_requested = Signal()
     diagnostics_requested = Signal()
+    export_logs_requested = Signal()
     speech_test_requested = Signal()
     speech_stop_requested = Signal()
     efendija_test_requested = Signal()
@@ -336,6 +337,9 @@ class SettingsWindow(QWidget):
 
     def set_status(self, text: str) -> None:
         self._set_status(text)
+
+    def set_log_export_state(self, state: str, path: str = "") -> None:
+        self._support_page.set_log_export_state(state, path)
 
     def set_save_error(self, failed: bool) -> None:
         self._save_note.setText(
@@ -450,6 +454,7 @@ class SettingsWindow(QWidget):
         self._support_page.toggle_logging_enabled.connect(self._toggle_logging_enabled)
         self._support_page.adjust_log_storage.connect(self._adjust_log_storage)
         self._support_page.diagnostics_requested.connect(self.diagnostics_requested.emit)
+        self._support_page.export_logs_requested.connect(self.export_logs_requested.emit)
         self._support_page.request_gaze_check.connect(self._request_gaze_check)
 
     def _build_top_bar(self) -> QFrame:

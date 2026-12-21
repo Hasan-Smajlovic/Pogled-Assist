@@ -126,6 +126,7 @@ class HotbarWindow(HotbarSpeech, QWidget):
         self._recording_badge = RecordingBadge(self._buttons[SETTINGS], compact=True)
         self._recording_badge.bind_indicator(self._diagnostic_recordings.indicator)
         self._diagnostic_recordings.changed.connect(self._recording_changed)
+        self._diagnostic_recordings.logs_exported.connect(self._logs_exported)
         self._build_restore_button()
         self._connect_signals()
         self._configure_eye_tracking()
@@ -827,6 +828,7 @@ class HotbarWindow(HotbarSpeech, QWidget):
         window.calibration_requested.connect(self._launch_tobii_calibration)
         window.gaze_check_requested.connect(self._open_gaze_check)
         window.diagnostics_requested.connect(self._open_diagnostics)
+        window.export_logs_requested.connect(self._export_logs)
         window.speech_test_requested.connect(self._test_current_speech_settings)
         window.efendija_test_requested.connect(self._test_efendija)
         window.speech_stop_requested.connect(self._speech.stop)
@@ -846,6 +848,9 @@ class HotbarWindow(HotbarSpeech, QWidget):
         self._recording_changed()
         window.set_speech_playback_state(self._speech.playback_state)
         window.set_save_error(self._settings_save_failed)
+        window.set_log_export_state(
+            "exporting" if self._diagnostic_recordings.exporting_logs else "ready"
+        )
         window.show_fullscreen_on_primary()
         diagnostics.emit(
             "settings_shown", priority=True, duration_ms=(time.monotonic() - requested_at) * 1000
@@ -903,6 +908,15 @@ class HotbarWindow(HotbarSpeech, QWidget):
             environment,
             simulated=self._simulate_gaze,
         )
+
+    def _export_logs(self) -> None:
+        started = self._diagnostic_recordings.export_logs()
+        if self._settings_window is not None:
+            self._settings_window.set_log_export_state("exporting" if started else "failed")
+
+    def _logs_exported(self, outcome: str, path: str) -> None:
+        if self._settings_window is not None:
+            self._settings_window.set_log_export_state(outcome, path)
 
     def _open_diagnostics(self) -> None:
         if self._diagnostics_window is not None:
