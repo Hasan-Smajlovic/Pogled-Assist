@@ -5,11 +5,20 @@ from PySide6.QtWidgets import QFrame, QWidget
 
 from .settings_controls import SettingsControls, content_layout, setting_row, styled_label
 
+LOG_EXPORT_TEXT = {
+    "ready": "Svi logovi u jedan ZIP u folderu Preuzimanja.",
+    "exporting": "Izvozim logove… Možete nastaviti koristiti aplikaciju.",
+    "saved": "ZIP je sačuvan: {path}. Pregledajte ga prije slanja.",
+    "empty": "Još nema logova za izvoz. Uključite zapisivanje ili snimite problem.",
+    "failed": "Izvoz logova nije uspio. Logovi su netaknuti; pokušajte ponovo.",
+}
+
 
 class SupportSettingsPage(QFrame):
     toggle_logging_enabled = Signal()
     adjust_log_storage = Signal(int)
     diagnostics_requested = Signal()
+    export_logs_requested = Signal()
     request_gaze_check = Signal()
 
     def __init__(self, controls: SettingsControls, parent: QWidget | None = None) -> None:
@@ -58,6 +67,15 @@ class SupportSettingsPage(QFrame):
         )
         grid.addWidget(self._diagnostics_button, 0, 1, 2, 1)
         layout.addWidget(row)
+        row, grid, self._export_status = setting_row(
+            self, "Pošaljite logove podršci", LOG_EXPORT_TEXT["ready"]
+        )
+        self._export_status.setAccessibleName("Stanje izvoza logova")
+        self._export_button = controls.button(
+            "Izvezi logove", self.export_logs_requested.emit, QSize(270, 58)
+        )
+        grid.addWidget(self._export_button, 0, 1, 2, 1)
+        layout.addWidget(row)
         row, grid, _hint = setting_row(
             self, "Provjerite pogled", "Položaj očiju, preciznost i proba odabira."
         )
@@ -67,6 +85,10 @@ class SupportSettingsPage(QFrame):
         grid.addWidget(self._check_button, 0, 1, 2, 1)
         layout.addWidget(row)
         layout.addStretch(1)
+
+    def set_log_export_state(self, state: str, path: str = "") -> None:
+        self._export_button.setEnabled(state != "exporting")
+        self._export_status.setText(LOG_EXPORT_TEXT[state].format(path=path))
 
     def refresh(self, settings):
         self._logging_checkbox.setChecked(settings.logging_enabled)
