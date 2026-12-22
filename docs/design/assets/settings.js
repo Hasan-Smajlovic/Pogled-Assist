@@ -60,6 +60,22 @@
     });
   }
   renderLogBudget();
+  const exportStates = {
+    ready: [false, 'Svi logovi u jedan ZIP u folderu Preuzimanja.'],
+    exporting: [true, 'Izvozim logove… Možete nastaviti koristiti aplikaciju.'],
+    done: [false, 'ZIP je sačuvan: C:\\Users\\Ali\\Downloads\\pogled-logovi-20261221-103000.zip. Pregledajte ga prije slanja.'],
+    error: [false, 'Izvoz logova nije uspio. Logovi su netaknuti; pokušajte ponovo.'],
+  };
+  function renderLogExport(state) {
+    const [busy, text] = exportStates[state] || exportStates.ready;
+    $('export-logs').disabled = busy;
+    $('export-logs-status').textContent = text;
+  }
+  $('export-logs').addEventListener('click', () => {
+    renderLogExport('exporting');
+    setTimeout(() => renderLogExport(query.get('export') === 'error' ? 'error' : 'done'), 1200);
+  });
+  renderLogExport(query.get('export'));
   $('logging-enabled').addEventListener('change', event => {
     ReferenceDesign.writeSession('logging-enabled', event.target.checked);
     $('settings-status').textContent = event.target.checked ? 'Opće zapisivanje je uključeno.' : 'Opće zapisivanje je isključeno. Ručno pokrenuto dijagnostičko snimanje nastavlja do svog završetka.';

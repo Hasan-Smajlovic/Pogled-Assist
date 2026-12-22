@@ -493,7 +493,15 @@ def test_restart_recovers_over_budget_crash_remnants_without_touching_active_cap
         "\n".join(trace.read_text(encoding="utf-8").splitlines()[:-1]) + "\n", encoding="utf-8"
     )
     active = writer.start_recording(folder, 1, context())
-    wait_for(lambda: writer.recording_status()["state"] == "recording")
+    # The start records stay buffered until the writer's next flush. Measure the active capture
+    # after they reach disk, or a slow runner sees it grow past the budget during recovery.
+    wait_for(
+        lambda: (
+            writer.recording_status()["state"] == "recording"
+            and (folder / active / "snimak.jsonl").stat().st_size
+            == writer.recording_status()["bytes"]
+        )
+    )
     store = RecordingStore(folder)
     sizes = [sum(path.stat().st_size for path in (folder / key).iterdir()) for key in ids]
     active_size = sum(path.stat().st_size for path in (folder / active).iterdir())
@@ -521,3 +529,99 @@ def test_manual_shutdown_returns_without_waiting_for_a_blocked_file(
     assert writer.stop()
     item = finish(writer, folder, stop=False)
     assert item["reason"] == "shutdown" and not item["complete"]
+
+
+def _managed_logs(root):
+    recording = root / "diagnostic-recordings" / ("b" * 32)
+    recording.mkdir(parents=True)
+    (root / "diagnostics").mkdir()
+    files = {
+        "latest.txt": b"current text log\n",
+        "20261220_101500_1234.txt": b"archived text log\n",
+        f"diagnostics/{'c' * 32}.jsonl": b'{"event": "session_start"}\n',
+        f"diagnostic-recordings/{'b' * 32}/recording.json": b"{}\n",
+        f"diagnostic-recordings/{'b' * 32}/snimak.jsonl": b'{"event": "recording"}\n',
+    }
+    for name, payload in files.items():
+        (root / name).write_bytes(payload)
+    # Unknown and unmanaged files never leave the installation.
+    (root / "notes.txt").write_bytes(b"private")
+    (root / "gaze-check").mkdir()
+    (root / "gaze-check" / "report.json").write_bytes(b"{}")
+    return files
+
+
+def test_log_export_packs_every_managed_log_with_a_manifest(writer, tmp_path):
+    from pogled_assist import log_export
+
+    root = tmp_path / "install" / "logs"
+    files = _managed_logs(root)
+    outbox = tmp_path / "Downloads"
+    outbox.mkdir()
+    store = RecordingStore(root / "diagnostic-recordings")
+    destination = log_export.export_logs_to_folder(
+        store, (tmp_path / "missing", outbox), "pogled-logovi-test.zip"
+    )
+    assert destination == outbox / "pogled-logovi-test.zip"
+    with ZipFile(destination) as archive:
+        names = set(archive.namelist())
+        assert names == {f"logs/{name}" for name in files} | {"manifest.json"}
+        for name, payload in files.items():
+            assert archive.read(f"logs/{name}") == payload
+        manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["app_version"] == "0.1.0" and manifest["missing_files"] == []
+    assert {item["path"]: item["sha256"] for item in manifest["files"]} == {
+        f"logs/{name}": hashlib.sha256(payload).hexdigest() for name, payload in files.items()
+    }
+    assert not list(outbox.glob(".logs-export-*"))
+    assert not module._RESERVATIONS
+
+
+def test_log_export_tolerates_growing_and_vanishing_sources_and_reserves_them(
+    writer, tmp_path, monkeypatch
+):
+    from pogled_assist import log_export
+
+    root = tmp_path / "logs"
+    files = _managed_logs(root)
+    copy, fstat = log_export._copy, log_export.os.fstat
+    reserved = []
+    growing = root / "latest.txt"
+
+    def change_sources(path, archive, name):
+        # Sources are copied in path order; retention removes a later one meanwhile.
+        reserved.append(set(module._RESERVATIONS))
+        (root / "diagnostics" / f"{'c' * 32}.jsonl").unlink(missing_ok=True)
+        return copy(path, archive, name)
+
+    def grow_after_size_snapshot(descriptor):
+        result = fstat(descriptor)
+        if result.st_ino == growing.stat().st_ino:
+            with growing.open("ab") as stream:
+                stream.write(b"written after the copy started\n")
+        return result
+
+    monkeypatch.setattr(log_export.os, "fstat", grow_after_size_snapshot)
+    monkeypatch.setattr(log_export, "_copy", change_sources)
+    manifest = log_export.export_logs(
+        RecordingStore(root / "diagnostic-recordings"), tmp_path / "out.zip"
+    )
+    assert manifest["missing_files"] == [f"logs/diagnostics/{'c' * 32}.jsonl"]
+    assert reserved and all(module._path_key(growing) in keys for keys in reserved)
+    assert not module._RESERVATIONS
+    with ZipFile(tmp_path / "out.zip") as archive:
+        assert archive.read("logs/latest.txt") == files["latest.txt"]
+
+
+def test_log_export_refuses_empty_history_and_destinations_inside_logs(writer, tmp_path):
+    from pogled_assist import log_export
+
+    root = tmp_path / "logs"
+    store = RecordingStore(root / "diagnostic-recordings")
+    with pytest.raises(log_export.NoLogsError):
+        log_export.export_logs(store, tmp_path / "empty.zip")
+    assert not (tmp_path / "empty.zip").exists()
+    _managed_logs(root)
+    with pytest.raises(ValueError, match="inside the logs folder"):
+        log_export.export_logs(store, root / "diagnostics" / "out.zip")
+    assert not module._RESERVATIONS

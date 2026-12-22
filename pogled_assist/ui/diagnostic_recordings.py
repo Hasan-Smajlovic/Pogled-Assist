@@ -9,17 +9,31 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
 
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QStandardPaths, Qt, QTimer, Signal
 
 from .. import diagnostics
 from ..diagnostic_recording import RecordingReadError, RecordingStore
+from ..log_export import NoLogsError, default_filename, export_logs_to_folder
 from ..logging_setup import recording_writer
 from .recording_badge import RecordingIndicator
+
+
+def log_export_folders() -> tuple[Path, ...]:
+    """Downloads first, then Desktop and home; the file worker picks the first that exists."""
+    locations = (
+        QStandardPaths.StandardLocation.DownloadLocation,
+        QStandardPaths.StandardLocation.DesktopLocation,
+        QStandardPaths.StandardLocation.HomeLocation,
+    )
+    return tuple(
+        Path(path) for location in locations if (path := QStandardPaths.writableLocation(location))
+    )
 
 
 class DiagnosticRecordings(QObject):
     changed = Signal()
     exported = Signal(str, bool)
+    logs_exported = Signal(str, str)  # outcome ("saved", "empty", "failed") and saved ZIP path
     _finished = Signal(object)
 
     def __init__(self, store: RecordingStore, parent: QObject | None = None, *, writer=None):
@@ -34,6 +48,7 @@ class DiagnosticRecordings(QObject):
         self._reload_pending = False
         self.history_error = False
         self._exporting = False
+        self.exporting_logs = False
         self._queue: Queue = Queue(maxsize=4)
         self._stopped = Event()
         self._worker = None
@@ -126,6 +141,14 @@ class DiagnosticRecordings(QObject):
             self.store.release_export(recording_id)
         return self._exporting
 
+    def export_logs(self, folders: tuple[Path, ...] | None = None) -> bool:
+        """Queue one ZIP of all managed logs; the outcome arrives through ``logs_exported``."""
+        if self._stopped.is_set() or self.exporting_logs:
+            return False
+        value = (folders or log_export_folders(), default_filename())
+        self.exporting_logs = self._submit("export_logs", "", value)
+        return self.exporting_logs
+
     def _submit(self, action, key, value) -> bool:
         try:
             self._queue.put_nowait((action, key, value))
@@ -158,7 +181,9 @@ class DiagnosticRecordings(QObject):
             return True, self._file_operation(action, value)
         except RecordingReadError:
             return False, "unreadable"
-        except Exception:
+        except NoLogsError:
+            return False, "empty"
+        except Exception:  # noqa: BLE001 - any other file failure is reported as failed
             return False, None
         finally:
             if action == "export":
@@ -169,6 +194,8 @@ class DiagnosticRecordings(QObject):
             return self.store.recover_and_load(active_id=value)
         if action == "maintenance":
             return self.store.maintain()
+        if action == "export_logs":
+            return export_logs_to_folder(self.store, *value)
         return self.store.export(*value)
 
     def _apply(self, outcome) -> None:
@@ -182,6 +209,11 @@ class DiagnosticRecordings(QObject):
             return
         if action == "load":
             self._apply_load(success, result)
+            return
+        if action == "export_logs":
+            self.exporting_logs = False
+            outcome = "saved" if success else "empty" if result == "empty" else "failed"
+            self.logs_exported.emit(outcome, str(result) if success else "")
             return
         self._exporting = False
         if result == "unreadable":
