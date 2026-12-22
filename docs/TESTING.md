@@ -32,6 +32,8 @@ Coverage merge tests collect each distinct input once and copy shards when only 
 | Recording admission, loss accounting, crash recovery, retention and support ZIPs | `tests/app/test_diagnostic_recording.py`, `tests/app/test_diagnostic_report.py`, `tests/app/test_diagnostic_regressions.py`, `tests/ui/test_diagnostics_e2e.py` and `tests/ui/test_diagnostic_reasons_e2e.py` |
 | Logging equivalence, blocked sinks and input responsiveness | `tests/app/test_diagnostics.py`, `tests/app/test_logging_async.py` and `tests/ui/test_gaze_diagnostics_e2e.py` |
 | Parallel checks, coverage merging and pinned tool installation | `tests/tooling/test_dev_environment.py` and `tests/tooling/test_dev_coverage.py` |
+| Static stages, exception-policy enforcement, baseline additions and reviewed inventories, real tool rejection, stable CI names and Dependabot scope | `tests/tooling/test_static_checks.py`, `tests/tooling/test_check_policy.py`, `tests/tooling/test_type_baseline.py` and `tests/tooling/test_static_boundaries.py` |
+| Maintained guides, skill metadata and human-review path ownership | `tests/tooling/test_repository_docs.py` |
 | Tracking notice timing, context and geometry | `tests/gaze/test_tracking_feedback.py`, `tests/ui/test_tracking_feedback_e2e.py` and `tests/ui/test_hotbar_tracking_e2e.py` |
 | Native Stream Engine startup, callbacks and cleanup | `tests/gaze/test_stream_engine_native.py` (`FakeLibrary`, without a Tobii DLL or streaming thread) |
 | x86 bridge messages and shutdown | `tests/gaze/test_bridge_protocol.py` and `tests/gaze/test_bridge_entrypoint.py` |
@@ -54,13 +56,16 @@ Coverage merge tests collect each distinct input once and copy shards when only 
 | Windows and UI fakes | `tests/ui/_ui_fakes.py` |
 | Hotbar fixtures | `tests/ui/_hotbar_fixtures.py` |
 | Speech fixtures | `tests/ui/_speech_fixtures.py` |
+| UI dictionary preload | `tests/ui/conftest.py` |
 | Synthetic gallery services | `scripts/ui/capture_ui.py` (`Preview*` services) and `scripts/ui/capture_pointer_overlays.py` (`PreviewDesktop`) |
 
 `tests/ui/test_settings_pages.py` exercises standalone Settings pages against a plain parent and shared controls, including mouse and gaze signals carrying choice values. Window workflow tests retain validation, interruption and persistence checks.
 
 Import fixtures from helper modules, not other test modules, so changed-path selection can identify consumers. Qt cleanup closes top-level widgets and delivers deferred deletion before the next test. Wait for actual geometry, visibility, state or signals through the event loop; sleeps or layout requests alone can miss pending child visibility and polish.
 
-Service fixtures cancel requests and join speech, account and network workers before their Qt owners leave scope. Unhandled worker-thread exceptions fail the suite. Provider regressions must exercise queued eye transitions, stale gaze after a GUI stall, and callbacks pending during reconnect/shutdown; sequential callbacks cannot prove their dispatch ordering.
+UI tests load the real bundled suggestion model once per test process before creating windows. A cold `lru_cache` can run the same load in several prediction threads; rapid window creation under coverage can then leave many model loads contending on the tracer. Preloading keeps the real dictionary and prediction behavior while avoiding repeated cold loads. Cold loading, failed loading and worker preloading remain covered by the suggestion tests outside `tests/ui/`.
+
+Service fixtures cancel requests and join speech, account and network workers before their Qt owners leave scope. `speech_workers` yields its tracked threads and restores the previous thread factory on exit, so a nested context joins its own workers and the enclosing fixture context tracks later ones. Cancellation tests use `wait_for_speech_workers` to require a started worker, wait for every tracked worker to exit and process queued Qt events before checking that late results were discarded. Unhandled worker-thread exceptions fail the suite. Provider regressions must exercise queued eye transitions, stale gaze after a GUI stall, and callbacks pending during reconnect/shutdown; sequential callbacks cannot prove their dispatch ordering.
 
 Repository documentation tests check required guides/templates, local links and anchors, skill metadata and Claude pointers. Skill metadata requires unique YAML keys, non-empty `name` and `description`, a name matching the folder, and a pointer with identical metadata linking to the source. Generated reports and model checksums follow the [language guide](../language/bs/README.md).
 
@@ -71,7 +76,7 @@ Repository documentation tests check required guides/templates, local links and 
 - Keep deliberately blocked log sinks blocked until the producer finishes. The timeout detects a hang; it is not a throughput target. Compare logging off/basic/trace and manual recording through the same input sequence. [Diagnostic verification](DIAGNOSTICS.md#diagnostic-log-analysis) covers the remaining lifecycle and loss cases.
 - Independent PowerShell probes may share the module-scoped driver in `tests/_powershell.py`. Each case keeps its own working directory, child scope and environment. Batch only bodies that return or throw: `exit` terminates the driver. The harness restores streams, environment and location and kills the process tree on its 120-second deadline. Assert production environment recovery before harness cleanup.
 - Full installer/updater transactions, concurrent updaters, real parallel-stage cleanup and `dev.ps1` initialization/environment-recovery tests retain separate processes and their own cleanup assertions. Updater decisions use deterministic process records; installer tests retain real running-executable checks.
-- Git hotfix cases copy a base history with independent objects and refs. Never share a mutable repository across cases; preserve merge shapes, conflicts, already-applied changes, version preservation and reruns.
+- Git hotfix and type-baseline cases copy a base history with independent objects and refs. Never share a mutable repository across cases; preserve merge shapes, conflicts, already-applied changes, version preservation and reruns.
 
 ## Conditional tests
 
