@@ -3,9 +3,9 @@ pytest==9.2.0
 pytest-qt==4.5.0
 pytest-cov==7.1.0
 pytest-xdist==3.9.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 tomli==2.5.0
-ruff==0.17.7
+ruff==0.17.8
 basedpyright==1.40.2
 import-linter==2.15
 zizmor==1.30.1
