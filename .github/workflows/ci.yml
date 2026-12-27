@@ -152,6 +152,17 @@ jobs:
             --cov-report=term-missing:skip-covered `
             --cov-report=xml:coverage.xml
 
+      # A pull request run renders the merge into its target branch, so the gallery
+      # compares against that first parent.
+      - name: Record the target commit behind the screenshots
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          if [[ -d dist/ui-gallery ]]; then
+            git cat-file -p HEAD |
+              awk '$1 == "parent" && !found { print $2; found = 1 }' > dist/ui-gallery/base-commit.txt
+          fi
+
       - name: Upload UI review galleries
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -159,7 +170,8 @@ jobs:
           name: ui-gallery
           path: dist/ui-gallery
           if-no-files-found: warn
-          retention-days: 14
+          # Development screenshots are the "before" side of later PR galleries.
+          retention-days: ${{ github.event_name == 'push' && 90 || 14 }}
 
       - name: Upload test results
         if: always()

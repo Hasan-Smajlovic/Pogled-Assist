@@ -17,6 +17,7 @@ from scripts.ui import prepare_ui_gallery_site as site
 BASE_URL = "https://example.github.io/Pogled-Assist"
 FIRST_SHA = "a" * 40
 SECOND_SHA = "b" * 40
+BASE_SHA = "c" * 40
 
 
 def test_legacy_dual_resolution_archive_publishes_only_720p(tmp_path):
@@ -540,6 +541,152 @@ def test_status_cli_requires_run_id_and_attempt_together(monkeypatch, option):
     assert raised.value.code == 2
 
 
+def test_comment_shows_only_changed_screens_as_before_and_after(tmp_path):
+    api = FakeGitHub()
+    api.archives[101] = _archive(
+        {
+            "1280x720/speech.png": _png(),
+            "1280x720/hotbar.png": _png(pixel=b"\x00\x00\x00"),
+            "1280x720/settings-gaze.png": _png(level=0, metadata=True),
+            "1280x720/speech-new-state.png": _png(),
+            "base-commit.txt": BASE_SHA,
+        }
+    )
+    _add_baseline(
+        api,
+        {
+            "1280x720/speech.png": _png(),
+            "1280x720/hotbar.png": _png(),
+            "1280x720/settings-gaze.png": _png(level=9),
+            "1280x720/speech-old-state.png": _png(),
+        },
+    )
+
+    comments = site.prepare_site(api, tmp_path / "site", BASE_URL)
+
+    body = comments[0]["body"]
+    url = f"{BASE_URL}/pr-1/artifact-101"
+    assert "Screens: 1 changed, 1 new, 1 removed" in body
+    assert f"`development` at `{BASE_SHA[:7]}`" in body
+    assert (
+        f"| Hotbar | ![Hotbar before]({url}/before/1280x720/hotbar.png) | "
+        f"![Hotbar after]({url}/1280x720/hotbar.png) |"
+    ) in body
+    assert (
+        "| Speech new state (new) | — | "
+        f"![Speech new state after]({url}/1280x720/speech-new-state.png) |"
+    ) in body
+    assert "Removed: `Speech old state`" in body
+    # Unchanged pixels stay out of the comment, even with other compression or metadata.
+    assert "1280x720/speech.png" not in body
+    assert "settings-gaze" not in body
+    assert "View main UI screenshots" not in body
+    directory = tmp_path / "site" / "pr-1" / "artifact-101"
+    assert (directory / "before" / "1280x720" / "hotbar.png").read_bytes() == _png()
+    assert (directory / "before" / "1280x720" / "speech-old-state.png").exists()
+    assert not (directory / "before" / "1280x720" / "speech.png").exists()
+    page = (directory / "changes.html").read_text(encoding="utf-8")
+    assert 'src="before/1280x720/hotbar.png"' in page
+    assert 'src="1280x720/speech-new-state.png"' in page
+    assert "speech.png" not in page
+    assert 'href="changes.html"' in (directory / "index.html").read_text(encoding="utf-8")
+
+
+def test_screens_another_pr_merged_are_not_reported_as_this_prs_changes(tmp_path):
+    # The PR branched at BASE_SHA. Another PR then changed the hotbar, and CI rendered
+    # this PR merged into that newer development commit.
+    tip = "e" * 40
+    white, black = _png(), _png(pixel=b"\x00\x00\x00")
+    api = FakeGitHub()
+    api.archives[101] = _archive(
+        {"1280x720/speech.png": black, "1280x720/hotbar.png": black, "base-commit.txt": tip}
+    )
+    _add_baseline(api, {"1280x720/speech.png": white, "1280x720/hotbar.png": white})
+    _add_baseline(
+        api,
+        {"1280x720/speech.png": white, "1280x720/hotbar.png": black},
+        run_id=202,
+        sha=tip,
+    )
+
+    body = site.prepare_site(api, tmp_path / "site", BASE_URL)[0]["body"]
+
+    assert f"**Screens: 1 changed** compared with `development` at `{tip[:7]}`" in body
+    assert "| Speech |" in body
+    assert "Hotbar" not in body
+
+
+def test_comment_says_when_no_screen_changed(tmp_path):
+    api = FakeGitHub()
+    _add_baseline(api, {"1280x720/speech.png": _png(metadata=True)})
+
+    comments = site.prepare_site(api, tmp_path / "site", BASE_URL)
+
+    body = comments[0]["body"]
+    assert f"**No screen changed** compared with `development` at `{BASE_SHA[:7]}`." in body
+    assert "![" not in body
+    assert not (tmp_path / "site" / "pr-1" / "artifact-101" / "before").exists()
+
+
+def test_many_changes_are_listed_on_the_before_and_after_page(tmp_path):
+    api = FakeGitHub()
+    names = [f"1280x720/state-{index:02d}.png" for index in range(site.MAX_COMMENT_CHANGES + 2)]
+    files = {name: _png(pixel=b"\x00\x00\x00") for name in names}
+    api.archives[101] = _archive({**files, "base-commit.txt": BASE_SHA})
+    _add_baseline(api, {name: _png() for name in names})
+
+    body = site.prepare_site(api, tmp_path / "site", BASE_URL)[0]["body"]
+
+    assert body.count("| State ") == site.MAX_COMMENT_CHANGES
+    assert "2 more on the [before and after page]" in body
+
+
+def test_failed_pr_ci_does_not_report_unrendered_screens_as_removed(tmp_path):
+    api = FakeGitHub()
+    api.runs[101]["conclusion"] = "failure"
+    _add_baseline(api, {"1280x720/speech.png": _png(), "1280x720/hotbar.png": _png()})
+
+    body = site.prepare_site(api, tmp_path / "site", BASE_URL)[0]["body"]
+
+    assert "No screen changed" in body
+    assert "Removed" not in body
+
+
+@pytest.mark.parametrize(
+    ("change", "recorded"),
+    [
+        ({}, SECOND_SHA),
+        ({"event": "pull_request"}, BASE_SHA),
+        ({"conclusion": "failure"}, BASE_SHA),
+        ({"head_branch": "master"}, BASE_SHA),
+        ({"head_repository": {"id": 11}}, BASE_SHA),
+        ({"workflow_id": 99}, BASE_SHA),
+        # An artifact from before CI recorded the commit, and values that are not one.
+        ({}, None),
+        ({}, "development"),
+        ({}, BASE_SHA + " " * 40),
+    ],
+)
+def test_without_a_trusted_base_gallery_the_main_screenshots_remain(tmp_path, change, recorded):
+    api = FakeGitHub()
+    files = {"1280x720/speech.png": _png()}
+    if recorded is not None:
+        files["base-commit.txt"] = recorded
+    api.archives[101] = _archive(files)
+    _add_baseline(api, {"1280x720/speech.png": _png(pixel=b"\x00\x00\x00")})
+    api.runs[201].update(change)
+
+    comments = site.prepare_site(api, tmp_path / "site", BASE_URL)
+
+    body = comments[0]["body"]
+    assert "cannot be shown" in body
+    assert "View main UI screenshots" in body
+    assert "Screens:" not in body
+    assert "No screen changed" not in body
+    assert 201 not in api.downloads
+    assert not (tmp_path / "site" / "pr-1" / "artifact-101" / "changes.html").exists()
+
+
 class FakeGitHub:
     def __init__(self):
         self.pulls = [_pull(1)]
@@ -550,6 +697,7 @@ class FakeGitHub:
                 {
                     "1280x720/speech.png": _png(),
                     "1280x720/index.html": '<script src="https://attacker.example"></script>',
+                    "base-commit.txt": BASE_SHA,
                 }
             )
         }
@@ -608,7 +756,7 @@ def _pull(number, sha=FIRST_SHA):
         "title": f"UI change {number}",
         "state": "open",
         "head": {"repo": {"id": 11}, "ref": f"feat/{number}-ui", "sha": sha},
-        "base": {"ref": "development"},
+        "base": {"ref": "development", "sha": "d" * 40},
     }
 
 
@@ -645,6 +793,29 @@ def _artifact(run_id, sha=FIRST_SHA, number=1):
     }
 
 
+def _add_baseline(api, files, run_id=201, sha=BASE_SHA):
+    api.runs[run_id] = {
+        **_run(0, run_id, sha),
+        "event": "push",
+        "head_repository": {"id": 10},
+        "head_branch": "development",
+        "pull_requests": [],
+    }
+    api.artifacts.append(
+        {
+            **_artifact(run_id, sha),
+            "workflow_run": {
+                "id": run_id,
+                "repository_id": 10,
+                "head_repository_id": 10,
+                "head_branch": "development",
+                "head_sha": sha,
+            },
+        }
+    )
+    api.archives[run_id] = _archive(files)
+
+
 def _archive(files):
     output = io.BytesIO()
     with ZipFile(output, "w") as zipped:
@@ -656,7 +827,7 @@ def _archive(files):
     return output.getvalue()
 
 
-def _png(metadata=False, gamma=False):
+def _png(metadata=False, gamma=False, pixel=b"\x11\x22\x33", level=-1):
     def chunk(kind, content):
         return (
             struct.pack(">I", len(content))
@@ -673,6 +844,6 @@ def _png(metadata=False, gamma=False):
         + chunk(b"IHDR", header)
         + color
         + text
-        + chunk(b"IDAT", zlib.compress(b"\x00\x11\x22\x33"))
+        + chunk(b"IDAT", zlib.compress(b"\x00" + pixel, level))
         + chunk(b"IEND", b"")
     )

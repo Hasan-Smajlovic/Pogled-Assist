@@ -2,6 +2,7 @@
 
 import time
 from dataclasses import replace
+from unittest.mock import patch
 
 from PySide6.QtCore import QPoint
 from PySide6.QtGui import QGuiApplication
@@ -19,9 +20,13 @@ from pogled_assist.ui.gaze_check_views import TARGETS, TRIAL_WORD
 from pogled_assist.ui.gaze_check_window import GazeCheckWindow
 
 SAMPLE_SECONDS = 0.1
+CAPTURE_CLOCK = 1000.0
 
 
 class CaptureGazeCheck:
+    # A frozen clock keeps freshness, telemetry windows and measured durations
+    # independent of rendering speed, so repeated renders are identical.
+    @patch.object(time, "monotonic", new=lambda: CAPTURE_CLOCK)
     def capture_gaze_check(self) -> None:
         window = GazeCheckWindow(self.gaze_settings)
         self.widgets.append(window)
