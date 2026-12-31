@@ -11,7 +11,7 @@ import struct
 import subprocess
 import zlib
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path, PurePosixPath
@@ -37,11 +37,15 @@ PREVIEWS = (
     ("keyboard-letters.png", "Keyboard"),
     ("quick-actions-menu.png", "Quick actions"),
 )
+# Keep the PR comment short; the before/after page lists every change.
+MAX_COMMENT_CHANGES = 10
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_GALLERY_BYTES = 128 * 1024 * 1024
 MAX_SITE_BYTES = 512 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# CI records the target-branch commit that a pull request's screenshots include.
+BASE_COMMIT_FILE = "base-commit.txt"
 # Preserve color and pixel data without publishing embedded text.
 PNG_RENDERING_CHUNKS = frozenset(
     (b"IHDR", b"PLTE", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"IDAT", b"IEND")
@@ -58,6 +62,8 @@ def prepare_site(api, output_dir: Path, base_url: str) -> list[dict]:
     _prepare_directory(output_dir)
     for pull in source.pulls:
         gallery = source.find(pull)
+        if gallery is not None:
+            gallery = source.with_changes(gallery)
         comments.append(_comment_payload(pull, gallery, base_url))
         if gallery is None:
             continue
@@ -248,20 +254,75 @@ def read_images(archive: bytes) -> dict[str, bytes]:
     return images
 
 
+def read_base_commit(archive: bytes) -> str | None:
+    """Return the target commit CI merged the PR into, if the artifact records one."""
+    with ZipFile(io.BytesIO(archive)) as zipped:
+        for entry in zipped.infolist():
+            if entry.orig_filename == BASE_COMMIT_FILE and entry.file_size <= 64:
+                sha = zipped.read(entry).decode("ascii", "replace").strip()
+                return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+    return None
+
+
+@dataclass(frozen=True)
+class Baseline:
+    """Screenshots of the target-branch commit that CI merged the PR into."""
+
+    run: dict
+    artifact: dict
+    images: dict[str, bytes]
+
+
+@dataclass(frozen=True)
+class Changes:
+    changed: tuple[str, ...]
+    added: tuple[str, ...]
+    removed: tuple[str, ...]
+
+    def __bool__(self) -> bool:
+        return bool(self.changed or self.added or self.removed)
+
+
+def compare_images(
+    before: dict[str, bytes], after: dict[str, bytes], *, complete: bool = True
+) -> Changes:
+    """Compare decoded pixel data, so PNG compression or metadata alone is not a change."""
+    changed = tuple(
+        path
+        for path in sorted(after)
+        if path in before and _pixels(before[path]) != _pixels(after[path])
+    )
+    added = tuple(sorted(after.keys() - before.keys()))
+    # A failed render can omit screens that still exist, so only a complete run reports removals.
+    removed = tuple(sorted(before.keys() - after.keys())) if complete else ()
+    return Changes(changed, added, removed)
+
+
 @dataclass(frozen=True)
 class Gallery:
     pull: dict
     run: dict
     artifact: dict
     images: dict[str, bytes]
+    base_commit: str | None = None
+    baseline: Baseline | None = None
+    changes: Changes | None = None
 
     @property
     def path(self) -> str:
         return f"pr-{self.pull['number']}/artifact-{self.artifact['id']}"
 
     @property
+    def before_images(self) -> dict[str, bytes]:
+        if self.baseline is None or self.changes is None:
+            return {}
+        paths = (*self.changes.changed, *self.changes.removed)
+        return {path: self.baseline.images[path] for path in paths}
+
+    @property
     def size(self) -> int:
-        return sum(len(content) for content in self.images.values())
+        images = (*self.images.values(), *self.before_images.values())
+        return sum(len(content) for content in images)
 
     def card(self) -> str:
         return (
@@ -304,19 +365,56 @@ class GallerySource:
                 continue
             if not self._has_commit(pull, run["head_sha"]):
                 continue
-            images = self._read_images(artifact)
-            if images is not None:
-                return Gallery(pull, run, artifact, images)
+            archive = self._read_archive(artifact)
+            if archive is not None:
+                return Gallery(pull, run, artifact, *archive)
         return None
+
+    def with_changes(self, gallery: Gallery) -> Gallery:
+        baseline = self.baseline(gallery)
+        if baseline is None:
+            return gallery
+        complete = gallery.run["conclusion"] == "success"
+        try:
+            changes = compare_images(baseline.images, gallery.images, complete=complete)
+        except (ValueError, zlib.error) as error:
+            print(f"Skipped the comparison for PR #{gallery.pull['number']}: {error}")
+            return gallery
+        return replace(gallery, baseline=baseline, changes=changes)
+
+    def baseline(self, gallery: Gallery) -> Baseline | None:
+        """Find screenshots of the target commit that the PR's screenshots include."""
+        branch = gallery.pull["base"]["ref"]
+        commit = gallery.base_commit
+        if commit is None:
+            return None
+        candidates = [
+            artifact
+            for artifact in self.artifacts
+            if _matches_baseline_artifact(artifact, branch, self.repository_id)
+            and artifact["workflow_run"]["head_sha"] == commit
+        ]
+        for artifact in sorted(candidates, key=lambda item: item["id"], reverse=True):
+            run = self._run(artifact["workflow_run"]["id"])
+            if not _is_baseline_run(run, branch, commit, self.workflow_id, self.repository_id):
+                continue
+            if artifact.get("created_at", "") < run.get("run_started_at", ""):
+                continue
+            archive = self._read_archive(artifact)
+            if archive is not None:
+                return Baseline(run, artifact, archive[0])
+        return None
+
+    def _run(self, run_id: int) -> dict:
+        if run_id not in self.runs:
+            self.runs[run_id] = self.api.get(f"actions/runs/{run_id}")
+        return self.runs[run_id]
 
     def _matching_run(self, artifact: dict, pull: dict) -> dict | None:
         if not _matches_artifact(artifact, pull, self.repository_id):
             return None
         source = artifact["workflow_run"]
-        run_id = source["id"]
-        if run_id not in self.runs:
-            self.runs[run_id] = self.api.get(f"actions/runs/{run_id}")
-        run = self.runs[run_id]
+        run = self._run(source["id"])
         if not _matches_pull(run, pull, self.workflow_id, source["head_sha"]):
             return None
         # A rerun must not reuse an image uploaded before its current attempt started.
@@ -334,9 +432,10 @@ class GallerySource:
             }
         return sha in self.commits[number]
 
-    def _read_images(self, artifact: dict) -> dict[str, bytes] | None:
+    def _read_archive(self, artifact: dict) -> tuple[dict[str, bytes], str | None] | None:
         try:
-            return read_images(self.api.download(artifact["id"]))
+            archive = self.api.download(artifact["id"])
+            return read_images(archive), read_base_commit(archive)
         except (BadZipFile, ValueError, OSError, RuntimeError, zlib.error) as error:
             print(f"Skipped UI artifact {artifact['id']}: {error}")
             return None
@@ -375,6 +474,32 @@ def _matches_artifact(artifact: dict, pull: dict, repository_id: int) -> bool:
         source.get("head_repository_id") == pull["head"]["repo"]["id"]
         and source.get("head_branch") == pull["head"]["ref"]
     )
+
+
+def _matches_baseline_artifact(artifact: dict, branch: str, repository_id: int) -> bool:
+    if artifact["name"] != "ui-gallery" or artifact["expired"]:
+        return False
+    if artifact["size_in_bytes"] > MAX_ARCHIVE_BYTES:
+        return False
+    source = artifact.get("workflow_run") or {}
+    return (
+        source.get("repository_id") == repository_id
+        and source.get("head_repository_id") == repository_id
+        and source.get("head_branch") == branch
+    )
+
+
+def _is_baseline_run(
+    run: dict, branch: str, sha: str, workflow_id: int, repository_id: int
+) -> bool:
+    """Only a successful push to the target branch renders a complete, trusted baseline."""
+    if run["workflow_id"] != workflow_id or run["event"] != "push":
+        return False
+    if run["status"] != "completed" or run["conclusion"] != "success":
+        return False
+    if (run.get("head_repository") or {}).get("id") != repository_id:
+        return False
+    return run["head_branch"] == branch and run["head_sha"] == sha
 
 
 def _matches_pull(run: dict, pull: dict, workflow_id: int, head_sha: str) -> bool:
@@ -513,6 +638,20 @@ def _safe_png(content: bytes) -> bytes:
     raise ValueError("A PNG image is incomplete or has trailing content.")
 
 
+def _pixels(content: bytes) -> tuple[bytes, ...]:
+    """Return the decoded image stream of an already checked PNG."""
+    chunks = list(_png_chunks(content))
+    width, height = struct.unpack_from(">II", chunks[0].data)
+    # Eight bytes per pixel (16-bit RGBA) plus one filter byte per row bounds the stream.
+    limit = height * (1 + width * 8)
+    decoder = zlib.decompressobj()
+    stream = decoder.decompress(b"".join(c.data for c in chunks if c.kind == b"IDAT"), limit + 1)
+    if len(stream) > limit:
+        raise ValueError("A PNG image has more pixel data than its size allows.")
+    shape = tuple(c.raw for c in chunks if c.kind in (b"IHDR", b"PLTE", b"tRNS"))
+    return (*shape, stream)
+
+
 def _rendering_chunk(chunk: PngChunk) -> bytes:
     if chunk.kind == b"IHDR":
         raise ValueError("A PNG image has a duplicate header.")
@@ -574,21 +713,80 @@ def _write_gallery(directory: Path, gallery: Gallery) -> None:
         for path in selected:
             name = PurePosixPath(path).name
             (target / name).write_bytes(images[path])
-            titles[name.removesuffix(".png")] = (
-                name.removesuffix(".png").replace("-", " ").capitalize()
-            )
+            titles[name.removesuffix(".png")] = _title(path)
         _write_page(
             target / "index.html",
             f"PR #{pull['number']} · {resolution}",
             '<p><a href="../">Back to resolutions</a></p>' + gallery_content(titles),
         )
         links.append(f'<li><a href="{resolution}/">{resolution}: {len(selected)} images</a></li>')
+    if gallery.baseline is not None and gallery.changes is not None:
+        _write_changes(directory, gallery, gallery.baseline.run, gallery.changes)
+        links.insert(0, f'<li><a href="changes.html">{_change_summary(gallery.changes)}</a></li>')
     _write_page(
         directory / "index.html",
         f"PR #{pull['number']}: {pull['title']}",
         f"<p>Rendered commit <code>{run['head_sha']}</code>.</p>"
         '<p><a href="../../">All PR galleries</a></p><ul>' + "".join(links) + "</ul>",
     )
+
+
+def _write_changes(directory: Path, gallery: Gallery, run: dict, changes: Changes) -> None:
+    """Publish before images next to the PR images and pair them on one page."""
+    for path, content in gallery.before_images.items():
+        target = directory / "before" / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+    sections = [
+        _change_section(path, "Changed", before=f"before/{path}", after=path)
+        for path in changes.changed
+    ]
+    sections += [_change_section(path, "New", after=path) for path in changes.added]
+    sections += [
+        _change_section(path, "Removed", before=f"before/{path}") for path in changes.removed
+    ]
+    content = (
+        f"<p>{escape(_change_summary(changes))}. Before: <code>{escape(run['head_branch'])}</code> "
+        f"at <code>{run['head_sha'][:7]}</code>, the commit CI merged this PR into. "
+        f"After: <code>{gallery.run['head_sha'][:7]}</code>.</p>"
+        '<p><a href="./">Back to the PR gallery</a></p>' + "".join(sections)
+    )
+    _write_page(
+        directory / "changes.html", f"PR #{gallery.pull['number']}: changed screens", content
+    )
+
+
+def _change_section(path: str, state: str, *, before: str = "", after: str = "") -> str:
+    title = escape(_title(path))
+
+    def image(label: str, source: str) -> str:
+        if not source:
+            return f"<article><h3>{label}</h3><p>Not present.</p></article>"
+        source = escape(source, quote=True)
+        return (
+            f'<article><h3>{label}</h3><a href="{source}" target="_blank" rel="noopener">'
+            f'<img loading="lazy" src="{source}" alt="{title}, {label.lower()}"></a></article>'
+        )
+
+    return (
+        f'<section><h2>{title} <small>{state}</small></h2><div class="shots pair">'
+        f"{image('Before', before)}{image('After', after)}</div></section>"
+    )
+
+
+def _change_summary(changes: Changes) -> str:
+    if not changes:
+        return "No screen changed"
+    counts = (
+        (len(changes.changed), "changed"),
+        (len(changes.added), "new"),
+        (len(changes.removed), "removed"),
+    )
+    return "Screens: " + ", ".join(f"{count} {label}" for count, label in counts if count)
+
+
+def _title(path: str) -> str:
+    return PurePosixPath(path).name.removesuffix(".png").replace("-", " ").capitalize()
 
 
 def _write_page(path: Path, title: str, content: str) -> None:
@@ -613,8 +811,60 @@ def _comment(base_url: str, gallery: Gallery) -> str:
     if run["head_sha"] != pull["head"]["sha"]:
         lines.extend(["", "These previews are from an earlier commit in this PR."])
     lines.extend(["", "Resolutions: " + " · ".join(_resolution_links(url, gallery.images))])
-    lines.extend(_preview_section(url, gallery.images))
+    if gallery.baseline is None or gallery.changes is None:
+        lines.extend(["", _no_baseline_text(pull)])
+        lines.extend(_preview_section(url, gallery.images))
+    else:
+        lines.extend(_changes_section(url, gallery, gallery.baseline.run, gallery.changes))
     return "\n".join(lines)
+
+
+def _no_baseline_text(pull: dict) -> str:
+    return (
+        f"No `{pull['base']['ref']}` screenshots are available for the commit CI merged "
+        "this PR into, so changed screens cannot be shown. "
+        "The main screenshots are shown instead."
+    )
+
+
+def _changes_section(url: str, gallery: Gallery, run: dict, changes: Changes) -> list[str]:
+    base = f"`{run['head_branch']}` at `{run['head_sha'][:7]}`"
+    if not changes:
+        return ["", f"**No screen changed** compared with {base}."]
+    lines = [
+        "",
+        f"**{_change_summary(changes)}** compared with {base} · "
+        f"[Before and after]({url}/changes.html)",
+    ]
+    rows = [
+        *(
+            f"| {_title(path)} | ![{_title(path)} before]({url}/before/{path}) | "
+            f"![{_title(path)} after]({url}/{path}) |"
+            for path in changes.changed
+        ),
+        *(
+            f"| {_title(path)} (new) | — | ![{_title(path)} after]({url}/{path}) |"
+            for path in changes.added
+        ),
+    ]
+    if rows:
+        lines.extend(
+            ["", "| Screen | Before | After |", "| --- | --- | --- |", *rows[:MAX_COMMENT_CHANGES]]
+        )
+    if len(rows) > MAX_COMMENT_CHANGES:
+        lines.extend(
+            [
+                "",
+                f"{len(rows) - MAX_COMMENT_CHANGES} more on the [before and after page]({url}/changes.html).",
+            ]
+        )
+    if changes.removed:
+        lines.extend(["", "Removed: " + ", ".join(f"`{_title(path)}`" for path in changes.removed)])
+    if gallery.run["conclusion"] != "success":
+        lines.extend(
+            ["", "CI did not pass, so screens it did not render are not listed as removed."]
+        )
+    return lines
 
 
 def _resolution_links(url: str, images: dict[str, bytes]) -> list[str]:

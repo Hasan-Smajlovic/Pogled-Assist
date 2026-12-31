@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import os
+import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
+from _clock import slow_monotonic
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QWidget
 
@@ -202,6 +205,63 @@ def _is_shared_ring(color) -> bool:
     """Match the filled arc of the shared selection ring (#84c5d9)."""
 
     return abs(color.red() - 0x84) + abs(color.green() - 0xC5) + abs(color.blue() - 0xD9) < 24
+
+
+@pytest.mark.e2e
+def test_repeated_capture_produces_identical_screenshots(qapp, tmp_path, monkeypatch):
+    # PR galleries compare images with the target branch; random report ids, clock
+    # times or measured durations would make unchanged screens look changed.
+    first = capture_ui(tmp_path / "first", profile="full", groups=("gaze-check",))
+    # The second render runs on a much slower "machine": every clock reading is later.
+    slow_monotonic(monkeypatch, 0.25)
+    second = capture_ui(tmp_path / "second", profile="full", groups=("gaze-check",))
+
+    assert [path.name for path in first] == [path.name for path in second]
+    assert [
+        path.name
+        for path, repeat in zip(first, second, strict=True)
+        if path.read_bytes() != repeat.read_bytes()
+    ] == []
+
+
+@pytest.mark.e2e
+def test_capture_freezes_animated_busy_indicators(qapp, tmp_path):
+    from pogled_assist.ui.settings_controls import busy_indicator
+    from scripts.ui.capture_ui import _capture_widget
+
+    widget = QWidget()
+    indicator = busy_indicator(widget)
+    indicator.show()
+
+    _capture_widget(qapp, widget, tmp_path, "busy", (200, 40))
+
+    # A busy bar draws a different frame at every moment; the snapshot must not.
+    assert indicator.maximum() > indicator.minimum()
+    widget.close()
+
+
+@pytest.mark.e2e
+def test_preview_hotbar_keeps_the_synthetic_recording_badge(qapp, tmp_path):
+    from scripts.ui import capture_ui as preview
+
+    session = preview._CaptureSession(qapp, tmp_path, (1280, 720), frozenset(), ())
+    with ExitStack() as stack:
+        for active_patch in session.patches():
+            stack.enter_context(active_patch)
+        hotbar = preview.PreviewHotbar()
+        session.widgets.append(hotbar)
+        hotbar._recording_badge.set_status(
+            {"busy": True, "remaining_seconds": 83, "state": "recording"}
+        )
+        # A background history load that finishes late must not replace the badge.
+        deadline = time.monotonic() + 5
+        while hotbar._diagnostic_recordings.loading and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        qapp.processEvents()
+
+        assert hotbar._recording_badge.text() == "● 01:23"
+        session.close()
 
 
 def test_gallery_profiles_filter_before_grabbing_widgets(qapp, tmp_path, monkeypatch):

@@ -222,6 +222,8 @@ def page_html(title: str, content: str) -> str:
     a {{ color: #9ac7ff; }}
     nav {{ line-height: 2; }}
     .shots a {{ display: flex; align-items: center; height: 200px; background: #08090c; }}
+    .pair {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+    .pair a {{ height: auto; }}
     img {{ display: block; max-width: 100%; max-height: 100%; width: auto; height: auto;
       margin: auto; object-fit: contain; }}
     a:focus-visible {{ outline: 3px solid #9ac7ff; outline-offset: 3px; }}

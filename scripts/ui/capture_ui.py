@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 from contextlib import ExitStack
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
+from uuid import UUID
 
 if os.name == "nt":
     font_directory = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
@@ -15,7 +18,7 @@ if os.name == "nt":
         os.environ.setdefault("QT_QPA_FONTDIR", str(font_directory))
 
 from PySide6.QtCore import QCoreApplication, QEvent, QObject, QPoint, Qt, Signal
-from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QProgressBar, QPushButton, QWidget
 
 from pogled_assist import toolbar as toolbar_module
 from pogled_assist.interaction.mouse_controller import GazeSettings
@@ -30,10 +33,12 @@ from pogled_assist.speech.voice_state import ACTIVE_PLAYBACK_STATES, VoiceState
 from pogled_assist.suggestions.learning import LearningStore
 from pogled_assist.suggestions.model import WordModel
 from pogled_assist.suggestions.text import START
+from pogled_assist.tracking import gaze_check_session
 from pogled_assist.tracking.feedback import TrackingNotice
 from pogled_assist.tracking.status import TrackingState, TrackingStatus
 from pogled_assist.ui import settings_window as settings_module
 from pogled_assist.ui import sidebar_panel as sidebar_module
+from pogled_assist.ui.diagnostic_recordings import DiagnosticRecordings
 from pogled_assist.ui.gaze_check_window import GazeCheckWindow
 from pogled_assist.ui.gaze_feedback import set_gaze_feedback, set_gaze_paused
 from pogled_assist.ui.interaction_overlay import InteractionOverlayWindow
@@ -205,6 +210,16 @@ class PreviewSuggestionService(QObject):
         return None
 
 
+class PreviewRecordings(DiagnosticRecordings):
+    """Keep synthetic recording badges: no background scan of the developer's logs."""
+
+    def load(self) -> None:
+        return None
+
+    def poll(self) -> None:
+        return None
+
+
 class PreviewLibraryStore:
     read_error = False
 
@@ -258,6 +273,7 @@ def _capture_widget(
         # Reused native windows can retain the previous tab's cached geometry.
         widget.layout().invalidate()
         widget.layout().activate()
+    _freeze_busy_indicators(widget)
     widget.repaint()
     app.processEvents()
 
@@ -269,6 +285,14 @@ def _capture_widget(
     if pixmap.isNull() or not pixmap.save(str(image_path), "PNG", 80):
         raise RuntimeError(f"Could not render UI snapshot: {name}")
     return image_path
+
+
+def _freeze_busy_indicators(widget: QWidget) -> None:
+    # An indeterminate bar animates with elapsed time, so two renders of one state differ.
+    for bar in widget.findChildren(QProgressBar):
+        if bar.minimum() == bar.maximum() == 0:
+            bar.setRange(0, 3)
+            bar.setValue(1)
 
 
 def _write_gallery(output_dir: Path, snapshots: list[tuple[str, Path]]) -> Path:
@@ -316,6 +340,19 @@ def capture_ui(
     return [path for _, path in session.snapshots]
 
 
+def _synthetic_identity():
+    numbers = itertools.count(1)
+    return lambda: str(UUID(int=next(numbers)))
+
+
+def _synthetic_timestamp():
+    start = datetime(2026, 1, 15, 10, 30, tzinfo=timezone(timedelta(hours=1)))
+    seconds = itertools.count()
+    return lambda: (start + timedelta(seconds=30 * next(seconds))).isoformat(
+        timespec="milliseconds"
+    )
+
+
 class _CaptureSession(
     CaptureGazeCheck, CaptureSpeechVoices, CaptureDiagnostics, CapturePointerOverlays
 ):
@@ -347,6 +384,7 @@ class _CaptureSession(
                 os.environ,
                 dict.fromkeys(ENV_OVERRIDES, ""),
             ),
+            patch.object(toolbar_module, "DiagnosticRecordings", PreviewRecordings),
             patch.object(toolbar_module, "WindowsAppBar", PreviewAppBar),
             patch.object(toolbar_module, "WindowsInputController", PreviewInput),
             patch.object(toolbar_module, "SpeechService", PreviewSpeech),
@@ -359,6 +397,10 @@ class _CaptureSession(
             patch.object(sidebar_module, "WindowsAppBar", PreviewAppBar),
             patch.object(settings_module, "is_windows_startup_enabled", return_value=False),
             patch.object(ElevenAccount, "refresh_subscription", return_value=None),
+            # Fixed report ids and times keep unchanged screens byte-identical between
+            # CI runs, so PR galleries can show only the screens that changed.
+            patch.object(gaze_check_session, "identity", _synthetic_identity()),
+            patch.object(gaze_check_session, "timestamp", _synthetic_timestamp()),
         )
 
     def capture(
